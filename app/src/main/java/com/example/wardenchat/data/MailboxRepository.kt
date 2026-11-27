@@ -6,7 +6,6 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.util.Log
-import com.google.android.gms.tasks.Tasks
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.DocumentChange
 import com.google.firebase.firestore.FirebaseFirestore
@@ -15,6 +14,7 @@ import com.google.firebase.firestore.Query
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.tasks.await
 
 class MailboxRepository(context: Context) {
 
@@ -47,7 +47,7 @@ class MailboxRepository(context: Context) {
     suspend fun ensureAnonymousAuth() {
         if (auth.currentUser == null) {
             try {
-                Tasks.await(auth.signInAnonymously())
+                auth.signInAnonymously().await()
                 Log.d("WardenChat", "Firebase Anonymous Auth başarılı: ${auth.currentUser?.uid}")
             } catch (e: Exception) {
                 Log.e("WardenChat", "Firebase Anonymous Auth hatası: ${e.message}", e)
@@ -63,14 +63,29 @@ class MailboxRepository(context: Context) {
         val uid = auth.currentUser?.uid ?: return
         val mapData = hashMapOf("ownerUid" to uid)
         try {
-            Tasks.await(
-                firestore.collection("identity_map")
-                    .document(peerId)
-                    .set(mapData)
-            )
+            firestore.collection("identity_map")
+                .document(peerId)
+                .set(mapData)
+                .await()
             Log.d("WardenChat", "identity_map yazıldı: $peerId")
         } catch (e: Exception) {
             Log.e("WardenChat", "identity_map yazılamadı", e)
+        }
+    }
+
+    /**
+     * Returns whether identity_map/{peerId} exists, or null if the lookup failed.
+     */
+    suspend fun identityMappingExists(peerId: String): Boolean? {
+        return try {
+            firestore.collection("identity_map")
+                .document(peerId)
+                .get()
+                .await()
+                .exists()
+        } catch (e: Exception) {
+            Log.e("WardenChat", "identity_map kontrol hatası", e)
+            null
         }
     }
 
@@ -80,11 +95,10 @@ class MailboxRepository(context: Context) {
     suspend fun clearIdentityMapping(peerId: String) {
         if (peerId.isBlank()) return
         try {
-            Tasks.await(
-                firestore.collection("identity_map")
-                    .document(peerId)
-                    .delete()
-            )
+            firestore.collection("identity_map")
+                .document(peerId)
+                .delete()
+                .await()
             Log.d("WardenChat", "Identity mapping silindi: $peerId")
         } catch (e: Exception) {
             Log.e("WardenChat", "Identity mapping silinemedi: ${e.message}", e)

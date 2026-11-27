@@ -44,6 +44,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -187,7 +188,8 @@ fun ChatDetailScreen(
                         items(messages, key = { it.id }) { message ->
                             MessageBubble(
                                 message = message,
-                                selfDestructEnabled = selfDestructEnabled
+                                selfDestructEnabled = selfDestructEnabled,
+                                onExpired = { viewModel.removeMessageById(peerId, message.id) }
                             )
                         }
                     }
@@ -268,7 +270,8 @@ fun ChatDetailScreen(
 @Composable
 private fun MessageBubble(
     message: ChatMessage,
-    selfDestructEnabled: Boolean
+    selfDestructEnabled: Boolean,
+    onExpired: () -> Unit
 ) {
     val alignment = if (message.isMine) Alignment.End else Alignment.Start
     val bubbleColor = if (message.isMine) AccentBlue8Alpha else DarkSurfaceVariant
@@ -311,7 +314,10 @@ private fun MessageBubble(
         )
     }
 
-    // Separate effect for self-destruct so toggling self-destruct doesn't re-trigger entry animation
+    // Separate effect for self-destruct so toggling self-destruct doesn't re-trigger entry animation.
+    // The 5-second countdown starts only once the message is actually on screen, so messages that
+    // arrive while the chat is closed are not lost before the user sees them.
+    val currentOnExpired by rememberUpdatedState(onExpired)
     LaunchedEffect(selfDestructEnabled) {
         if (selfDestructEnabled) {
             delay(4000)
@@ -319,6 +325,7 @@ private fun MessageBubble(
                 targetValue = 0f,
                 animationSpec = tween(durationMillis = 1000)
             )
+            currentOnExpired()
         } else {
             if (alpha.value < 1f && offsetY.value == 0f) {
                 alpha.snapTo(1f)

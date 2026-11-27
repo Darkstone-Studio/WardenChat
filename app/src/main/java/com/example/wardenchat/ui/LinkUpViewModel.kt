@@ -1,17 +1,19 @@
 package com.example.wardenchat.ui
 
 import android.app.Application
+import android.content.Context
 import android.util.Log
+import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.wardenchat.data.AppConstants
 import com.example.wardenchat.data.ChatMessage
 import com.example.wardenchat.data.ConnectionStatus
 import com.example.wardenchat.data.MailboxRepository
+import com.example.wardenchat.data.MessageNotifier
 import com.example.wardenchat.data.UserPreferencesRepository
 import com.example.wardenchat.data.room.ContactEntity
 import com.example.wardenchat.data.room.WardenDatabase
-import com.google.android.gms.tasks.Tasks
-import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -56,6 +58,7 @@ class LinkUpViewModel(application: Application) : AndroidViewModel(application) 
 
     private var mailboxListenerRegistration: ListenerRegistration? = null
     private var isOnline: Boolean = true
+    private var backgroundMessageCount = 0
 
     private val _myId = MutableStateFlow("")
     val myId: StateFlow<String> = _myId.asStateFlow()
@@ -171,18 +174,9 @@ class LinkUpViewModel(application: Application) : AndroidViewModel(application) 
             val savedId = userPrefsRepo.myIdFlow.first()
             if (!savedId.isNullOrBlank() && VALID_CODE_REGEX.matches(savedId)) {
                 _myId.value = savedId
-                try {
-                    val firestore = FirebaseFirestore.getInstance()
-                    val docSnapshot = Tasks.await(
-                        firestore.collection("identity_map").document(savedId).get()
-                    )
-                    if (!docSnapshot.exists()) {
-                        repository.saveIdentityMapping(savedId)
-                    } else {
-                        Log.d("WardenChat", "identity_map zaten mevcut: $savedId")
-                    }
-                } catch (e: Exception) {
-                    Log.e("WardenChat", "identity_map kontrol hatası", e)
+                if (repository.identityMappingExists(savedId) == true) {
+                    Log.d("WardenChat", "identity_map zaten mevcut: $savedId")
+                } else {
                     repository.saveIdentityMapping(savedId)
                 }
                 startMailboxListener(savedId)
@@ -256,15 +250,34 @@ class LinkUpViewModel(application: Application) : AndroidViewModel(application) 
         _conversations.value = currentMap
     }
 
-    private fun scheduleSelfDestructIfNeeded(peerId: String, messageId: String) {
-        val isEnabled = _selfDestructEnabled.value
-        Log.d("WardenChat", "zamanlayıcı kuruldu: $isEnabled")
-        if (isEnabled) {
-            viewModelScope.launch {
-                kotlinx.coroutines.delay(5000)
-                removeMessageById(peerId, messageId)
-            }
-        }
+    /**
+     * Called when the activity returns to the foreground: resets the background message counter
+     * and clears the new-message notification.
+     */
+    fun onAppForeground() {
+        backgroundMessageCount = 0
+        NotificationManagerCompat.from(getApplication<Application>())
+            .cancel(MessageNotifier.NEW_MESSAGE_NOTIFICATION_ID)
+    }
+
+    private fun isAppInForeground(): Boolean =
+        getApplication<Application>()
+            .getSharedPreferences(AppConstants.PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(AppConstants.KEY_IS_FOREGROUND, false)
+
+    /**
+     * The live listener deletes messages from Firestore as soon as it receives them, so the
+     * periodic worker never sees them. When the app is in the background, notify from here.
+     */
+    private fun notifyIfInBackground(senderId: String, senderName: String?) {
+        if (isAppInForeground()) return
+        backgroundMessageCount++
+        MessageNotifier.showNewMessages(
+            context = getApplication(),
+            count = backgroundMessageCount,
+            senderLabel = senderName ?: senderId,
+            senderId = senderId
+        )
     }
 
     private fun startMailboxListener(id: String) {
@@ -293,7 +306,7 @@ class LinkUpViewModel(application: Application) : AndroidViewModel(application) 
                     contactDao.updateLastMessage(senderId, text, timestamp)
                 }
 
-                scheduleSelfDestructIfNeeded(senderId, incomingMessage.id)
+                notifyIfInBackground(senderId, sanitizedSenderName)
                 true
             },
             onError = {
@@ -360,8 +373,6 @@ class LinkUpViewModel(application: Application) : AndroidViewModel(application) 
             contactDao.insertContact(ContactEntity(peerId = recipientId))
             contactDao.updateLastMessage(recipientId, trimmedText, newMessage.timestamp)
         }
-
-        scheduleSelfDestructIfNeeded(recipientId, newMessage.id)
 
         if (!isOnline) {
             viewModelScope.launch {

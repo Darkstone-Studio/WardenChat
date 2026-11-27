@@ -1,10 +1,7 @@
 package com.example.wardenchat
 
 import android.app.Application
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.content.Context
-import android.os.Build
 import android.util.Log
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -13,6 +10,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import com.example.wardenchat.data.AppConstants
 import com.example.wardenchat.data.MailboxCheckWorker
+import com.example.wardenchat.data.MessageNotifier
 import java.util.concurrent.TimeUnit
 
 class WardenApplication : Application() {
@@ -34,18 +32,8 @@ class WardenApplication : Application() {
     }
 
     private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                AppConstants.NOTIFICATION_CHANNEL_ID,
-                AppConstants.NOTIFICATION_CHANNEL_NAME,
-                NotificationManager.IMPORTANCE_HIGH,
-            ).apply {
-                description = "Gelen yeni mesajlar için arka plan bildirimleri"
-            }
-            val notificationManager = getSystemService(NotificationManager::class.java)
-            notificationManager?.createNotificationChannel(channel)
-            Log.d(TAG, "WardenApplication: NotificationChannel oluşturuldu.")
-        }
+        MessageNotifier.ensureChannel(this)
+        Log.d(TAG, "WardenApplication: NotificationChannel oluşturuldu.")
     }
 
     private fun scheduleMailboxCheckWorker() {
