@@ -1,0 +1,75 @@
+rules_version = '2';
+
+// Warden Chat security rules.
+//
+// identity_map/{code}                 -> { ownerUid }  : who owns an identity code
+// mailbox/{code}/messages/{messageId} -> pending message, deleted once delivered
+//
+// Guarantees:
+// - An identity code belongs to the first anonymous account that claims it and can never be taken over.
+// - Only the owner of a code can read or delete the messages waiting in its mailbox.
+// - A message can only be sent under a code that the sender owns (no impersonation).
+// - Messages may carry an expireAt (max ~8 days) so a TTL policy removes undelivered messages
+//   (optional during the transition period, see isValidMessage).
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isValidCode(code) {
+      return code is string
+        && code.matches('^[2-9A-HJ-NP-Z]{3}-[2-9A-HJ-NP-Z]{3}-[2-9A-HJ-NP-Z]{3}$');
+    }
+
+    function identityPath(code) {
+      return /databases/$(database)/documents/identity_map/$(code);
+    }
+
+    function ownsCode(code) {
+      return signedIn()
+        && isValidCode(code)
+        && exists(identityPath(code))
+        && get(identityPath(code)).data.ownerUid == request.auth.uid;
+    }
+
+    // TRANSITION: app versions <= 1.14.0 do not send expireAt, and some may omit senderName.
+    // Both are optional for now so those clients keep working; once everyone has updated,
+    // add 'senderName' and 'expireAt' to hasAll() and drop the optional branches.
+    function isValidMessage(m) {
+      return m.keys().hasOnly(['text', 'senderId', 'senderName', 'timestamp', 'delivered', 'expireAt'])
+        && m.keys().hasAll(['text', 'senderId', 'timestamp'])
+        && ownsCode(m.senderId)
+        && m.text is string && m.text.size() > 0 && m.text.size() <= 4096
+        && (!('senderName' in m) || m.senderName == null
+            || (m.senderName is string && m.senderName.size() <= 20))
+        && m.timestamp is int
+        && (!('delivered' in m) || m.delivered == false)
+        && (!('expireAt' in m)
+            || (m.expireAt is timestamp
+                && m.expireAt > request.time
+                && m.expireAt <= request.time + duration.value(8, 'd')));
+    }
+
+    match /identity_map/{code} {
+      // A free code (collision check) or your own mapping can be read; someone else's cannot.
+      allow get: if signedIn() && (resource == null || resource.data.ownerUid == request.auth.uid);
+      allow list: if false;
+
+      // First come, first served. Updates are denied so a mapping can never be hijacked.
+      allow create: if signedIn()
+        && isValidCode(code)
+        && request.resource.data.keys().hasOnly(['ownerUid'])
+        && request.resource.data.ownerUid == request.auth.uid;
+      allow update: if false;
+      allow delete: if signedIn() && resource.data.ownerUid == request.auth.uid;
+    }
+
+    match /mailbox/{code}/messages/{messageId} {
+      allow get, list, delete: if ownsCode(code);
+      allow create: if signedIn() && isValidCode(code) && isValidMessage(request.resource.data);
+      allow update: if false;
+    }
+  }
+}

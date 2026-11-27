@@ -777,9 +777,13 @@ fun ProfileScreen(
                 TextButton(
                     onClick = {
                         showRegenerateDialog = false
-                        viewModel.generateNewId()
-                        coroutineScope.launch {
-                            snackbarHostState.showSnackbar("Yeni kimlik oluşturuldu")
+                        viewModel.generateNewId { success ->
+                            coroutineScope.launch {
+                                snackbarHostState.showSnackbar(
+                                    if (success) "Yeni kimlik oluşturuldu"
+                                    else "Yeni kimlik oluşturulamadı, internet bağlantını kontrol et"
+                                )
+                            }
                         }
                     }
                 ) {

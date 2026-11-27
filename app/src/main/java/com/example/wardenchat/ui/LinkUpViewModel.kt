@@ -10,19 +10,22 @@ import com.example.wardenchat.data.AppConstants
 import com.example.wardenchat.data.ChatMessage
 import com.example.wardenchat.data.ConnectionStatus
 import com.example.wardenchat.data.MailboxRepository
+import com.example.wardenchat.data.MailboxRepository.IdentityClaim
 import com.example.wardenchat.data.MessageNotifier
 import com.example.wardenchat.data.UserPreferencesRepository
 import com.example.wardenchat.data.room.ContactEntity
 import com.example.wardenchat.data.room.WardenDatabase
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlin.random.Random
@@ -32,6 +35,8 @@ class LinkUpViewModel(application: Application) : AndroidViewModel(application) 
     companion object {
         // Pool: Uppercase letters + numbers, excluding O, I, 0, 1
         private const val CHAR_POOL = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+        // Must not exceed the limit in firestore.rules (text.size() <= 4096).
+        const val MAX_MESSAGE_LENGTH = 4096
         private val VALID_CODE_REGEX = Regex("^[2-9A-HJ-NP-Z]{3}-[2-9A-HJ-NP-Z]{3}-[2-9A-HJ-NP-Z]{3}$")
 
         fun sanitizeSenderName(rawName: String?): String? {
@@ -58,6 +63,8 @@ class LinkUpViewModel(application: Application) : AndroidViewModel(application) 
 
     private var mailboxListenerRegistration: ListenerRegistration? = null
     private var isOnline: Boolean = true
+    private var identityVerified = false
+    private var identityJob: Job? = null
     private var backgroundMessageCount = 0
 
     private val _myId = MutableStateFlow("")
@@ -98,12 +105,13 @@ class LinkUpViewModel(application: Application) : AndroidViewModel(application) 
     private val _selfDestructEnabled = MutableStateFlow(false)
     val selfDestructEnabled: StateFlow<Boolean> = _selfDestructEnabled.asStateFlow()
 
-    private val _uiEvent = MutableSharedFlow<String>()
-    val uiEvent: SharedFlow<String> = _uiEvent.asSharedFlow()
+    // Buffered so events raised before the chat list starts collecting (e.g. at startup) are not lost.
+    private val _uiEvent = Channel<String>(Channel.BUFFERED)
+    val uiEvent: Flow<String> = _uiEvent.receiveAsFlow()
 
     init {
         observeNetworkConnectivity()
-        loadOrGenerateId()
+        ensureIdentity()
         observeUsername()
         loadSelfDestructPreference()
     }
@@ -113,8 +121,10 @@ class LinkUpViewModel(application: Application) : AndroidViewModel(application) 
             repository.observeNetworkConnectivity().collect { online ->
                 isOnline = online
                 _connectionStatus.value = if (online) ConnectionStatus.READY else ConnectionStatus.OFFLINE
-                if (!online) {
-                    _uiEvent.emit("İnternet bağlantısı yok")
+                if (online) {
+                    ensureIdentity()
+                } else {
+                    _uiEvent.send("İnternet bağlantısı yok")
                 }
             }
         }
@@ -164,67 +174,100 @@ class LinkUpViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * Loads saved ID from DataStore after ensuring Firebase Anonymous Auth is complete.
-     * Checks if identity_map/{savedId} exists in Firestore; if not, creates it.
-     * Then starts listening to the mailbox.
+     * Loads the saved ID (or creates one) and makes sure identity_map/{id} belongs to this
+     * anonymous account before listening to the mailbox. Security rules only let the owner of a
+     * code read its mailbox or send under it. Safe to call repeatedly: it is a no-op once the
+     * identity is verified or while a verification is running, and is retried when the network
+     * comes back.
      */
-    private fun loadOrGenerateId() {
-        viewModelScope.launch {
-            repository.ensureAnonymousAuth()
+    private fun ensureIdentity() {
+        if (identityVerified || identityJob?.isActive == true) return
+        identityJob = viewModelScope.launch {
             val savedId = userPrefsRepo.myIdFlow.first()
-            if (!savedId.isNullOrBlank() && VALID_CODE_REGEX.matches(savedId)) {
-                _myId.value = savedId
-                if (repository.identityMappingExists(savedId) == true) {
-                    Log.d("WardenChat", "identity_map zaten mevcut: $savedId")
-                } else {
-                    repository.saveIdentityMapping(savedId)
+            if (savedId.isNullOrBlank() || !VALID_CODE_REGEX.matches(savedId)) {
+                if (!claimNewRandomId()) {
+                    Log.w("WardenChat", "Yeni kimlik alınamadı, bağlantı gelince tekrar denenecek")
                 }
-                startMailboxListener(savedId)
-            } else {
-                createNewRandomIdAndSave()
+                return@launch
+            }
+
+            _myId.value = savedId
+            when (repository.claimIdentity(savedId)) {
+                IdentityClaim.OWNED, IdentityClaim.CLAIMED -> onIdentityReady(savedId)
+                IdentityClaim.TAKEN -> {
+                    // The code is registered to another account, e.g. app data restored on a new
+                    // device. It can never be reclaimed, so switch to a fresh code.
+                    Log.w("WardenChat", "Kayıtlı kimlik başka bir hesaba ait: $savedId")
+                    if (claimNewRandomId()) {
+                        _uiEvent.send("Kimlik kodun bu cihazda doğrulanamadı, yeni bir kimlik oluşturuldu")
+                    }
+                }
+                IdentityClaim.ERROR ->
+                    Log.w("WardenChat", "Kimlik doğrulanamadı, bağlantı gelince tekrar denenecek")
             }
         }
     }
 
-    private suspend fun createNewRandomIdAndSave() {
-        repository.ensureAnonymousAuth()
-        val sb = StringBuilder()
+    private fun onIdentityReady(id: String) {
+        identityVerified = true
+        startMailboxListener(id)
+    }
+
+    private fun randomCode(): String = buildString {
         for (i in 0 until 9) {
-            val randomChar = CHAR_POOL[Random.nextInt(CHAR_POOL.length)]
-            sb.append(randomChar)
-            if (i == 2 || i == 5) {
-                sb.append("-")
-            }
+            append(CHAR_POOL[Random.nextInt(CHAR_POOL.length)])
+            if (i == 2 || i == 5) append('-')
         }
-        val newId = sb.toString()
-        _myId.value = newId
-        _conversations.value = emptyMap()
-        _connectionStatus.value = if (isOnline) ConnectionStatus.READY else ConnectionStatus.OFFLINE
-
-        userPrefsRepo.saveMyId(newId)
-        
-        // Ensure identity_map/{newId} is successfully written BEFORE starting listener
-        repository.saveIdentityMapping(newId)
-
-        startMailboxListener(newId)
     }
 
     /**
-     * Generates a new random 9-character ID, clears old mailbox messages and identity mapping in Firestore,
-     * updates DataStore and starts listening to the new mailbox. Triggers post-regeneration username dialog.
+     * Picks random codes until one can be registered to this account, then saves it and starts
+     * listening. Returns false if no code could be claimed (offline or Firebase error).
      */
-    fun generateNewId() {
-        viewModelScope.launch {
-            val oldId = _myId.value
+    private suspend fun claimNewRandomId(): Boolean {
+        for (attempt in 1..5) {
+            val newId = randomCode()
+            when (repository.claimIdentity(newId)) {
+                IdentityClaim.OWNED, IdentityClaim.CLAIMED -> {
+                    _myId.value = newId
+                    _conversations.value = emptyMap()
+                    userPrefsRepo.saveMyId(newId)
+                    onIdentityReady(newId)
+                    return true
+                }
+                IdentityClaim.TAKEN -> Log.d("WardenChat", "Kimlik çakışması, yeni kod deneniyor")
+                IdentityClaim.ERROR -> return false
+            }
+        }
+        return false
+    }
 
-            // Stop previous listener, clear old mailbox and old identity mapping
+    /**
+     * Claims a new random ID first, and only then deletes the old mailbox and identity mapping,
+     * so a failure (e.g. offline) leaves the current identity working.
+     * Triggers the post-regeneration username dialog on success.
+     */
+    fun generateNewId(onResult: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            identityJob?.join()
+            val oldId = _myId.value
+            val oldVerified = identityVerified
+
             mailboxListenerRegistration?.remove()
-            if (oldId.isNotEmpty()) {
+            mailboxListenerRegistration = null
+            identityVerified = false
+
+            if (!claimNewRandomId()) {
+                if (oldVerified && oldId.isNotEmpty()) onIdentityReady(oldId)
+                onResult(false)
+                return@launch
+            }
+
+            if (oldId.isNotEmpty() && oldVerified) {
                 repository.clearMailbox(oldId)
                 repository.clearIdentityMapping(oldId)
             }
-
-            createNewRandomIdAndSave()
+            onResult(true)
             _showUsernameDialogAfterRegenerate.value = true
         }
     }
@@ -309,9 +352,18 @@ class LinkUpViewModel(application: Application) : AndroidViewModel(application) 
                 notifyIfInBackground(senderId, sanitizedSenderName)
                 true
             },
-            onError = {
+            onError = { e ->
+                // A snapshot listener stops for good after an error. Drop the verified flag so the
+                // identity is checked again (and the listener restarted) when the network returns.
+                identityVerified = false
+                mailboxListenerRegistration = null
                 viewModelScope.launch {
-                    _uiEvent.emit("Mesaj kutusu dinlenirken hata oluştu")
+                    val permissionDenied = (e as? FirebaseFirestoreException)?.code ==
+                        FirebaseFirestoreException.Code.PERMISSION_DENIED
+                    _uiEvent.send(
+                        if (permissionDenied) "Mesaj kutusuna erişim reddedildi, kimlik yeniden doğrulanacak"
+                        else "Mesaj kutusu dinlenirken hata oluştu"
+                    )
                 }
             }
         )
@@ -328,7 +380,7 @@ class LinkUpViewModel(application: Application) : AndroidViewModel(application) 
         }
         if (formattedCode == _myId.value) {
             viewModelScope.launch {
-                _uiEvent.emit("Kendi kimliğinize mesaj gönderemezsiniz")
+                _uiEvent.send("Kendi kimliğinize mesaj gönderemezsiniz")
             }
             return false
         }
@@ -354,6 +406,12 @@ class LinkUpViewModel(application: Application) : AndroidViewModel(application) 
     fun sendMessage(recipientId: String, text: String) {
         val trimmedText = text.trim()
         if (trimmedText.isEmpty()) return
+        if (trimmedText.length > MAX_MESSAGE_LENGTH) {
+            viewModelScope.launch {
+                _uiEvent.send("Mesaj çok uzun (en fazla $MAX_MESSAGE_LENGTH karakter)")
+            }
+            return
+        }
 
         val currentName = displayName.value ?: "İsimsiz"
         val sanitizedSenderName = sanitizeSenderName(currentName) ?: "İsimsiz"
@@ -376,7 +434,7 @@ class LinkUpViewModel(application: Application) : AndroidViewModel(application) 
 
         if (!isOnline) {
             viewModelScope.launch {
-                _uiEvent.emit("İnternet bağlantısı yok, mesaj gönderilemedi")
+                _uiEvent.send("İnternet bağlantısı yok, mesaj gönderilemedi")
             }
             return
         }
@@ -390,8 +448,13 @@ class LinkUpViewModel(application: Application) : AndroidViewModel(application) 
                 // Sent successfully
             },
             onError = { e ->
+                val permissionDenied = (e as? FirebaseFirestoreException)?.code ==
+                    FirebaseFirestoreException.Code.PERMISSION_DENIED
                 viewModelScope.launch {
-                    _uiEvent.emit(e.message ?: "Mesaj yazılamadı")
+                    _uiEvent.send(
+                        if (permissionDenied) "Mesaj gönderilemedi: kimliğin henüz doğrulanmadı"
+                        else "Mesaj gönderilemedi"
+                    )
                 }
             }
         )
